@@ -18,6 +18,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
+	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/obmondo/gfetch/pkg/config"
 	"github.com/obmondo/gfetch/pkg/telemetry"
 )
@@ -35,8 +36,7 @@ const (
 )
 
 var (
-	resolverLocks = newKeyedLockManager()
-	openVoxLocks  = newKeyedLockManager()
+	openVoxLocks = newKeyedLockManager()
 )
 
 type keyedLockManager struct {
@@ -87,10 +87,6 @@ func (m *keyedLockManager) ForgetIfIdle(key string) {
 	if entry.refs == 0 {
 		delete(m.entries, key)
 	}
-}
-
-func acquireResolverLock(path string) func() {
-	return resolverLocks.Acquire(path)
 }
 
 func acquireOpenVoxDirLock(path string) func() {
@@ -321,9 +317,11 @@ func (s *Syncer) syncRepoOpenVox(ctx context.Context, repo *config.RepoConfig, o
 		return result
 	}
 
-	cachePath := filepath.Join(repo.LocalPath, metaDir, "cache.git")
-	resolverPath := filepath.Join(repo.LocalPath, metaDir)
-	resolverRepo, refs, err := loadResolverRepoAndRefs(ctx, repo.Name, resolverPath, cachePath, repo.URL, auth)
+	metaPath := filepath.Join(repo.LocalPath, metaDir)
+	cachePath := filepath.Join(metaPath, "cache.git")
+	cleanupStalenessLeftovers(metaPath)
+
+	refs, err := listOpenVoxRemoteRefs(ctx, repo.Name, repo.URL, auth)
 	newAuth, rerr := s.refreshAuthAfterSSHFailure(ctx, log, repo, auth, err)
 	if rerr != nil {
 		result.Err = rerr
@@ -331,7 +329,7 @@ func (s *Syncer) syncRepoOpenVox(ctx context.Context, repo *config.RepoConfig, o
 	}
 	if newAuth != nil {
 		auth = newAuth
-		resolverRepo, refs, err = loadResolverRepoAndRefs(ctx, repo.Name, resolverPath, cachePath, repo.URL, auth)
+		refs, err = listOpenVoxRemoteRefs(ctx, repo.Name, repo.URL, auth)
 	}
 	if err != nil {
 		if errors.Is(err, transport.ErrEmptyRemoteRepository) {
@@ -339,7 +337,7 @@ func (s *Syncer) syncRepoOpenVox(ctx context.Context, repo *config.RepoConfig, o
 			return result
 		}
 		telemetry.SyncFailuresTotal.WithLabelValues(repo.Name, "clone").Inc()
-		result.Err = fmt.Errorf("resolver repo: %w", err)
+		result.Err = fmt.Errorf("remote refs: %w", err)
 		return result
 	}
 
@@ -358,7 +356,7 @@ func (s *Syncer) syncRepoOpenVox(ctx context.Context, repo *config.RepoConfig, o
 	}
 
 	// Apply staleness filter *before* requesting fetch from central cache
-	matchedBranches = filterOpenVoxBranchesForSync(ctx, resolverRepo, cachePath, repo, opts, auth, matchedBranches, defaultBranch)
+	matchedBranches = filterOpenVoxBranchesForSync(ctx, repo, opts, auth, matchedBranches, defaultBranch)
 
 	telemetry.LocalActiveRefsCount.WithLabelValues(repo.Name).Set(float64(len(matchedBranches) + len(matchedTags)))
 
@@ -433,11 +431,10 @@ func (s *Syncer) syncCache(ctx context.Context, cachePath string, repo *config.R
 	slog.Warn("cache sync failed due to missing ref, retrying with refreshed ref list", "repo", repo.Name, "error", err)
 	telemetry.CacheSyncRetriesTotal.WithLabelValues(repo.Name).Inc()
 
-	resolverPath := filepath.Join(repo.LocalPath, metaDir)
-	_, refs, err := loadResolverRepoAndRefs(ctx, repo.Name, resolverPath, cachePath, repo.URL, auth)
+	refs, err := listOpenVoxRemoteRefs(ctx, repo.Name, repo.URL, auth)
 	if err != nil {
 		telemetry.SyncFailuresTotal.WithLabelValues(repo.Name, "clone").Inc()
-		result.Err = fmt.Errorf("resolver repo refresh: %w", err)
+		result.Err = fmt.Errorf("remote refs refresh: %w", err)
 		return result.Err
 	}
 
@@ -452,21 +449,17 @@ func (s *Syncer) syncCache(ctx context.Context, cachePath string, repo *config.R
 	return nil
 }
 
-func loadResolverRepoAndRefs(ctx context.Context, repoName, resolverPath, cachePath, remoteURL string, auth transport.AuthMethod) (*git.Repository, []*plumbing.Reference, error) {
-	releaseResolverLock := acquireResolverLock(resolverPath)
-	defer releaseResolverLock()
-
-	resolverRepo, err := getRepoWithSharedCache(resolverPath, cachePath, remoteURL, auth)
+// listOpenVoxRemoteRefs lists the remote's refs through an in-memory repo:
+// listing needs a remote but stores no objects.
+func listOpenVoxRemoteRefs(ctx context.Context, repoName, remoteURL string, auth transport.AuthMethod) ([]*plumbing.Reference, error) {
+	repo, err := git.Init(memory.NewStorage(), nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, fmt.Errorf("init in-memory repo: %w", err)
 	}
-
-	refs, err := listRemoteRefs(ctx, resolverRepo, auth, repoName, "openvox")
-	if err != nil {
-		return nil, nil, err
+	if _, err := repo.CreateRemote(&gitconfig.RemoteConfig{Name: RemoteOrigin, URLs: []string{remoteURL}}); err != nil {
+		return nil, fmt.Errorf("creating remote: %w", err)
 	}
-
-	return resolverRepo, refs, nil
+	return listRemoteRefs(ctx, repo, auth, repoName, "openvox")
 }
 
 func getRepoWithSharedCache(repoPath, cachePath, remoteURL string, auth transport.AuthMethod) (*git.Repository, error) {
@@ -868,7 +861,7 @@ func (s *Syncer) syncOpenVoxBranches(ctx context.Context, repo *config.RepoConfi
 	return nil
 }
 
-func filterOpenVoxBranchesForSync(ctx context.Context, resolverRepo *git.Repository, cachePath string, repo *config.RepoConfig, opts SyncOptions, auth transport.AuthMethod, branches []*plumbing.Reference, defaultBranch string) []*plumbing.Reference {
+func filterOpenVoxBranchesForSync(ctx context.Context, repo *config.RepoConfig, opts SyncOptions, auth transport.AuthMethod, branches []*plumbing.Reference, defaultBranch string) []*plumbing.Reference {
 	if !opts.PruneStale || !opts.Prune {
 		return branches
 	}
@@ -894,30 +887,26 @@ func filterOpenVoxBranchesForSync(ctx context.Context, resolverRepo *git.Reposit
 		telemetry.OpenVoxStaleBranchesSkippedTotal.WithLabelValues(repo.Name).Inc()
 	}
 
-	nonStale = resolveUnresolvedBranchStaleness(ctx, resolverRepo, cachePath, repo, opts, auth, unresolved, nonStale)
+	nonStale = resolveUnresolvedBranchStaleness(ctx, repo, opts, auth, unresolved, nonStale)
 	slog.Debug("staleness filter applied", "total", len(branches), "non_stale", len(nonStale), "unresolved", len(unresolved))
 	return nonStale
 }
 
-func resolveUnresolvedBranchStaleness(ctx context.Context, resolverRepo *git.Repository, cachePath string, repo *config.RepoConfig, opts SyncOptions, auth transport.AuthMethod, unresolved, nonStale []*plumbing.Reference) []*plumbing.Reference {
+func resolveUnresolvedBranchStaleness(ctx context.Context, repo *config.RepoConfig, opts SyncOptions, auth transport.AuthMethod, unresolved, nonStale []*plumbing.Reference) []*plumbing.Reference {
 	if len(unresolved) == 0 {
 		return nonStale
 	}
 
-	releaseResolverLock := acquireResolverLock(cachePath)
-	cleanup, err := batchFetchForStaleness(ctx, resolverRepo, unresolved, auth)
+	times, err := resolveCommitTimes(ctx, filepath.Join(repo.LocalPath, metaDir), repo.URL, auth, unresolved)
 	if err != nil {
-		releaseResolverLock()
-		slog.Warn("batch staleness fetch failed for unresolved branches, syncing unresolved set", "count", len(unresolved), "error", err)
+		slog.Warn("staleness check failed for unresolved branches, syncing unresolved set", "count", len(unresolved), "error", err)
 		return append(nonStale, unresolved...)
 	}
-	defer func() {
-		cleanup()
-		releaseResolverLock()
-	}()
 
 	for _, ref := range unresolved {
-		if isStaleLocal(resolverRepo, ref, opts.StaleAge) {
+		when, ok := times[ref.Hash().String()]
+		if ok && time.Since(time.Unix(when, 0)) > opts.StaleAge {
+			slog.Debug("skipping stale branch: no commits within age threshold", "branch", ref.Name().Short(), "max_age", opts.StaleAge, "commit_time", time.Unix(when, 0))
 			telemetry.OpenVoxStaleBranchesSkippedTotal.WithLabelValues(repo.Name).Inc()
 			continue
 		}

@@ -146,7 +146,7 @@ Directory names are sanitized: hyphens (`-`) and dots (`.`) are replaced with un
 
 If two refs produce the same sanitized name (e.g. `release-1` and `release.1` both become `release_1`), gfetch detects the collision and reports an error.
 
-A hidden `.gfetch-meta` directory is created under `local_path` to store a resolver repo used for listing remote refs.
+A hidden `.gfetch-meta` directory is created under `local_path` to store the shared object cache, lock files and the commit times used by the stale-branch check.
 
 When `openvox` is enabled, the `checkout` field is ignored (a warning is logged if both are set).
 
@@ -178,7 +178,7 @@ This produces a layout like:
 
 ```tree
 /etc/puppetlabs/code/environments/
-├── .gfetch-meta/          # internal resolver repo
+├── .gfetch-meta/          # internal cache and locks
 ├── main/                  # checked out from branch main
 ├── feature_foo/           # checked out from branch feature-foo
 ├── v1_0_0/                # checked out from tag v1.0.0
